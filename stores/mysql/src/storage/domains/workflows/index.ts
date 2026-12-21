@@ -39,7 +39,7 @@ import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { assertRunFence, claimTransaction, DB_NOW_MS, inTransaction, withRunFence } from '../../db/run-fencing';
 import type { Queryable } from '../../db/run-fencing';
 import type { StoreOperationsMySQL } from '../operations';
-import { generateTableSQL } from '../operations';
+import { generateIndexSQL, generateTableSQL } from '../operations';
 import { formatTableName, parseDateTime, quoteIdentifier, transformToSqlValue } from '../utils';
 
 const DUPLICATE_KEY_ERROR_CODES = new Set([1062, 'ER_DUP_ENTRY']);
@@ -95,6 +95,18 @@ async function readRunOwner(q: Queryable, runId: string): Promise<RunOwnershipRe
 const SUMMARY_WORKFLOW_ID_SQL = `JSON_EXTRACT(snapshot, '$.parentWorkflow.workflowId')`;
 const SUMMARY_RUN_ID_SQL = `JSON_EXTRACT(snapshot, '$.parentWorkflow.runId')`;
 
+/** Base name of the functional index backing listWorkflowRuns({ status }). */
+export const WORKFLOW_SNAPSHOT_STATUS_INDEX = 'mastra_workflow_snapshot_name_status_createdat_idx';
+
+/**
+ * Functional index expression for `snapshot.status`. MySQL 8.0.13+ matches
+ * `JSON_EXTRACT(snapshot, '$.status') = ?` against this expression, so
+ * listWorkflowRuns() can keep its current predicate. CHAR(32) covers every
+ * workflow status string, and utf8mb4_bin keeps the comparison binary-stable
+ * against the table's unicode_ci collation.
+ */
+export const WORKFLOW_SNAPSHOT_STATUS_INDEX_EXPR = "(CAST(snapshot->>'$.status' AS CHAR(32)) COLLATE utf8mb4_bin)";
+
 /**
  * The summary snapshot `listWorkflowRuns({ summary: true })` returns: `status` and `timestamp`
  * when set, and `parentWorkflow` with only its `workflowId` and `runId` when both are non-empty
@@ -141,17 +153,25 @@ export class WorkflowsMySQL extends WorkflowsStorage {
 
   /**
    * Returns default index definitions for the workflows domain tables.
-   * Currently no default indexes are defined for workflows.
+   * The status index is a functional expression so recovery's
+   * listWorkflowRuns({ workflowName, status }) filter can avoid scanning every
+   * off-page snapshot.
    */
-  static getDefaultIndexDefs(_prefix: string = ''): CreateIndexOptions[] {
-    return [];
+  static getDefaultIndexDefs(prefix: string = ''): CreateIndexOptions[] {
+    return [
+      {
+        name: `${prefix}${WORKFLOW_SNAPSHOT_STATUS_INDEX}`,
+        table: TABLE_WORKFLOW_SNAPSHOT,
+        columns: ['workflow_name', WORKFLOW_SNAPSHOT_STATUS_INDEX_EXPR, 'createdAt'],
+      },
+    ];
   }
 
   /**
    * Exports DDL statements for all managed tables.
    */
   static getExportDDL(): string[] {
-    return [
+    const statements = [
       generateTableSQL({
         tableName: TABLE_WORKFLOW_SNAPSHOT,
         schema: TABLE_SCHEMAS[TABLE_WORKFLOW_SNAPSHOT],
@@ -162,6 +182,12 @@ export class WorkflowsMySQL extends WorkflowsStorage {
         schema: RUN_FENCING_TABLE_SCHEMAS[TABLE_WORKFLOW_RUN_OWNERS],
       }),
     ];
+
+    for (const idx of WorkflowsMySQL.getDefaultIndexDefs()) {
+      statements.push(generateIndexSQL(idx));
+    }
+
+    return statements;
   }
 
   constructor({
@@ -199,12 +225,12 @@ export class WorkflowsMySQL extends WorkflowsStorage {
 
   /**
    * Creates default indexes for optimal query performance.
-   * Currently no default indexes are defined for workflows.
    */
   async createDefaultIndexes(): Promise<void> {
-    // oxlint-disable-next-line no-useless-return -- Preserve the explicit skip-index guard and its property read.
     if (this.#skipDefaultIndexes) return;
-    // No default indexes for workflows domain
+    for (const indexDef of this.getDefaultIndexDefinitions()) {
+      await this.operations.createIndex(indexDef);
+    }
   }
 
   /**

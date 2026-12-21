@@ -411,17 +411,9 @@ export class StoreOperationsMySQL extends StoreOperations {
         return dataType && PREFIX_TYPES.has(dataType) ? `${quoted}(191)` : quoted;
       };
 
-      // Build column list
-      const columnsStr = columns
-        .map(col => {
-          // Handle DESC/ASC modifiers
-          if (col.includes(' DESC') || col.includes(' ASC')) {
-            const [colName, ...modifiers] = col.split(' ');
-            return `${indexColumn(colName!)} ${modifiers.join(' ')}`;
-          }
-          return indexColumn(col);
-        })
-        .join(', ');
+      // Build column list. Functional expressions stay unquoted so MySQL can
+      // match JSON_EXTRACT(...) predicates against the indexed expression.
+      const columnsStr = columns.map(col => formatIndexColumnSQL(col, indexColumn)).join(', ');
 
       const uniqueStr = unique ? 'UNIQUE ' : '';
       const sql = `CREATE ${uniqueStr}INDEX ${indexName} ON ${tableName} (${columnsStr})`;
@@ -846,6 +838,58 @@ export function generateTableSQL({
   return `CREATE TABLE IF NOT EXISTS ${tableIdent} (\n${[...columns, ...tableConstraints].join(',\n')}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`;
 }
 
+const FUNCTIONAL_INDEX_EXPRESSION = /^\([\s\S]*\)$/;
+const UNSAFE_FUNCTIONAL_INDEX_EXPRESSION = /;|--|\/\*|\*\/|#/;
+const FUNCTIONAL_INDEX_ALLOWED = /^[A-Za-z0-9_$.`'"(),+\-*/<>=!|&%:\s]+$/;
+
+/**
+ * Formats one CREATE INDEX key part. Regular columns are quoted as identifiers.
+ * Parenthesized functional expressions are emitted as SQL so MySQL 8.0.13+ can
+ * index JSON paths without adding a generated column.
+ */
+export function formatIndexColumnSQL(
+  column: string,
+  formatIdentifier: (columnName: string) => string = colName => quoteIdentifier(colName, 'column name'),
+): string {
+  const trimmed = column.trim();
+  const expressionMatch = /^(\([\s\S]*\))(?:\s+(ASC|DESC))?$/i.exec(trimmed);
+  if (expressionMatch) {
+    const expression = expressionMatch[1]!;
+    assertSafeFunctionalIndexExpression(expression);
+    const order = expressionMatch[2] ? ` ${expressionMatch[2].toUpperCase()}` : '';
+    return `${expression}${order}`;
+  }
+
+  if (column.includes(' DESC') || column.includes(' ASC')) {
+    const [colName, ...modifiers] = column.split(' ');
+    return `${formatIdentifier(colName!)} ${modifiers.join(' ')}`;
+  }
+  return formatIdentifier(column);
+}
+
+function assertSafeFunctionalIndexExpression(expression: string): void {
+  if (
+    !FUNCTIONAL_INDEX_EXPRESSION.test(expression) ||
+    UNSAFE_FUNCTIONAL_INDEX_EXPRESSION.test(expression) ||
+    !FUNCTIONAL_INDEX_ALLOWED.test(expression) ||
+    expression.length > 512
+  ) {
+    throw new Error(`Invalid functional index expression: ${expression}`);
+  }
+
+  let depth = 0;
+  for (const char of expression) {
+    if (char === '(') depth += 1;
+    if (char === ')') depth -= 1;
+    if (depth < 0) {
+      throw new Error(`Invalid functional index expression: ${expression}`);
+    }
+  }
+  if (depth !== 0) {
+    throw new Error(`Invalid functional index expression: ${expression}`);
+  }
+}
+
 /**
  * Generates MySQL CREATE INDEX SQL for export.
  */
@@ -854,16 +898,7 @@ export function generateIndexSQL(options: CreateIndexOptions): string {
   const tableName = formatTableName(table as TABLE_NAMES);
   const indexName = quoteIdentifier(name, 'index name');
   const uniqueStr = unique ? 'UNIQUE ' : '';
-
-  const columnsStr = columns
-    .map(col => {
-      if (col.includes(' DESC') || col.includes(' ASC')) {
-        const [colName, ...modifiers] = col.split(' ');
-        return `${quoteIdentifier(colName!, 'column name')} ${modifiers.join(' ')}`;
-      }
-      return quoteIdentifier(col, 'column name');
-    })
-    .join(', ');
+  const columnsStr = columns.map(col => formatIndexColumnSQL(col)).join(', ');
 
   return `CREATE ${uniqueStr}INDEX ${indexName} ON ${tableName} (${columnsStr});`;
 }

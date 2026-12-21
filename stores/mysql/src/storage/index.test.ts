@@ -3,6 +3,7 @@ import { createPool } from 'mysql2/promise';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DatasetsMySQL } from './domains/datasets';
 import { StoreOperationsMySQL } from './domains/operations';
+import { WORKFLOW_SNAPSHOT_STATUS_INDEX } from './domains/workflows';
 
 import { MySQLStore } from './index';
 import type { MySQLStoreConfig } from './index';
@@ -270,6 +271,72 @@ describe('retention', () => {
       expect(rows).toHaveLength(1);
     } finally {
       await retentionStore.close();
+      await pool.end();
+    }
+  });
+});
+
+describe('workflow snapshot status index', () => {
+  // Recovery lists running/waiting runs with JSON_EXTRACT(snapshot, '$.status').
+  // Without this index that filter full-scans every off-page snapshot. (#33890)
+  it('lets listWorkflowRuns filter by status through the functional index', async () => {
+    const pool = createPool({ ...TEST_CONFIG, connectionLimit: 1 });
+    const indexStore = new MySQLStore({
+      ...TEST_CONFIG,
+      id: 'mysql-workflow-status-index-test',
+    });
+
+    try {
+      await indexStore.init();
+      const workflows = (await indexStore.getStore('workflows'))!;
+      await workflows.persistWorkflowSnapshot({
+        workflowName: 'status-idx-wf',
+        runId: 'run-running',
+        snapshot: { status: 'running' } as any,
+      });
+      for (let i = 0; i < 200; i++) {
+        await workflows.persistWorkflowSnapshot({
+          workflowName: 'status-idx-wf',
+          runId: `run-success-${i}`,
+          snapshot: { status: 'success' } as any,
+        });
+      }
+      await pool.query('ANALYZE TABLE mastra_workflow_snapshot');
+
+      const listed = await workflows.listWorkflowRuns({
+        workflowName: 'status-idx-wf',
+        status: 'running',
+        perPage: false,
+      });
+      expect(listed.runs.map(run => run.runId)).toEqual(['run-running']);
+
+      const [indexRows] = await pool.query(
+        `SELECT DISTINCT INDEX_NAME AS name FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mastra_workflow_snapshot'
+           AND INDEX_NAME = ?`,
+        [WORKFLOW_SNAPSHOT_STATUS_INDEX],
+      );
+      expect(indexRows).toHaveLength(1);
+
+      const [plan] = await pool.query(
+        `EXPLAIN SELECT workflow_name, run_id, resourceId, snapshot, createdAt, updatedAt
+         FROM mastra_workflow_snapshot
+         WHERE \`workflow_name\` = ? AND JSON_EXTRACT(\`snapshot\`, '$.status') = ?
+         ORDER BY \`createdAt\` DESC`,
+        ['status-idx-wf', 'running'],
+      );
+      expect((plan as Array<{ key: string | null }>).map(row => row.key)).toContain(WORKFLOW_SNAPSHOT_STATUS_INDEX);
+
+      await indexStore.init();
+      const [again] = await pool.query(
+        `SELECT DISTINCT INDEX_NAME AS name FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mastra_workflow_snapshot'
+           AND INDEX_NAME = ?`,
+        [WORKFLOW_SNAPSHOT_STATUS_INDEX],
+      );
+      expect(again).toHaveLength(1);
+    } finally {
+      await indexStore.close();
       await pool.end();
     }
   });

@@ -286,3 +286,5 @@ const memoryStore = await storage.getStore('memory')
 Use a durable MySQL database that your Mastra deployment can reach. Store credentials in environment variables, and enable SSL when your database provider requires it.
 
 Without SSL, connecting to MySQL 8 or later can fail with `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`. The server's default authentication sends the password encrypted with its RSA public key, and the driver won't fetch that key over a connection without SSL. Enable `ssl`, pass the key as `serverPublicKey`, or set `allowPublicKeyRetrieval: true` on a trusted network.
+
+On MySQL 8.0.13 and later, initialization creates `mastra_workflow_snapshot_name_status_createdat_idx` so workflow recovery can list runs by status without scanning every snapshot. The first build on a large existing `mastra_workflow_snapshot` table reads every row. Set `skipDefaultIndexes` if you manage indexes separately.
